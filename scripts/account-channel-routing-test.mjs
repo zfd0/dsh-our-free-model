@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { ACCOUNT_CHANNEL_PROVIDERS, accountChannelCatalog, createAccountChannelBridge } from '../src/adapter.js'
+import { ACCOUNT_CHANNEL_PROVIDERS, accountChannelAuthState as channelAuthSnapshot, accountChannelCatalog, createAccountChannelBridge } from '../src/adapter.js'
 import { createModelRuntime, createRuntimeStores } from '../src/core/runtime.js'
 import { startForwardServer } from '../src/forward.js'
 
@@ -47,19 +47,41 @@ const setup = complete => {
 let server
 try {
   const projected = accountChannelCatalog({
-    catalog: () => [...models, { id: 'buddy/removed' }, { id: 'codearts/removed' }, { id: 'our-free-model/recursive' }].map(row => ({ ...row, access_token: 'never-copy' })),
+    catalog: () => [...models, { id: 'minimaxintl/model-c' }, { id: 'buddy/removed' }, { id: 'codearts/removed' }, { id: 'our-free-model/recursive' }].map(row => ({ ...row, access_token: 'never-copy' })),
     complete() {},
   })
-  assert.deepEqual(projected.map(row => row.id), models.map(row => `account:${row.id}`))
+  assert.deepEqual(projected.map(row => row.id), [...models.map(row => `account:${row.id}`), 'account:minimaxintl/model-c'])
   assert.equal(projected[0].contextWindow, 200000)
   assert.equal(projected[0].vision, true)
   assert.ok(projected.every(row => !Object.hasOwn(row, 'access_token')))
-  assert.equal(ACCOUNT_CHANNEL_PROVIDERS.length, 10)
+  assert.equal(ACCOUNT_CHANNEL_PROVIDERS.length, 11)
   console.log('ok account metadata is whitelisted, capability-preserving and credential-free')
+
+  const expiredAccounts = [
+    { id: 'a', provider: 'trae', enabled: true, refreshable: false, credentialRef: 'private-reference', access_token: 'private-token' },
+    { id: 'b', provider: 'trae', enabled: true, refreshable: false },
+    ...['loomy', 'opencode', 'cline'].map(provider => ({ id: provider, provider, enabled: true, refreshable: false })),
+  ]
+  const dead = channelAuthSnapshot(expiredAccounts)
+  assert.deepEqual([...dead.needsReauth], ['trae'])
+  assert.deepEqual(Object.keys(dead.accounts[0]).sort(), ['enabled', 'id', 'needsReauth', 'provider'])
+  assert.ok(dead.accounts.filter(row => row.provider !== 'trae').every(row => row.needsReauth === false))
+  const international = channelAuthSnapshot([{ id: 'intl', provider: 'minimaxintl', enabled: true, refreshable: false }])
+  assert.equal(international.needsReauth.has('minimaxintl'), true)
+  const authFixture = setup(async () => { throw new Error('unusable lane must not dispatch') })
+  authFixture.setRows([{ id: 'trae/model', needsReauth: dead.needsReauth.has('trae') }])
+  assert.equal(authFixture.runtime.catalog.find(row => row.id === 'account:trae/model').needsReauth, true)
+  assert.ok(!Object.values(authFixture.runtime.state().membership).flat().includes('account:trae/model'))
+  const partialAuth = channelAuthSnapshot(expiredAccounts.map(row => row.id === 'b' ? { ...row, refreshable: true } : row))
+  assert.equal(partialAuth.needsReauth.has('trae'), false)
+  authFixture.setRows([{ id: 'trae/model', needsReauth: partialAuth.needsReauth.has('trae') }])
+  assert.ok(Object.values(authFixture.runtime.state().membership).flat().includes('account:trae/model'))
+  assert.equal(channelAuthSnapshot(expiredAccounts.map(row => row.id === 'b' ? { ...row, enabled: false, refreshable: true } : row)).needsReauth.has('trae'), true)
+  console.log('ok #716: lane-wide OAuth reauth excludes dead accounts, keeps partial lanes and access-only channels routable')
 
   let listed = [], dispatched
   const host = createAccountChannelBridge({
-    listModels: async provider => { listed.push(provider); return provider === 'qoder' ? [{ id: 'model-a', name: 'A', inputModalities: ['text', 'image'] }] : [] },
+    listModels: async provider => { listed.push(provider); return ['qoder', 'minimaxintl'].includes(provider) ? [{ id: 'model-a', name: 'A', inputModalities: ['text', 'image'] }] : [] },
     resolveModelInfo: async () => ({ context: { contextWindow: 200000 }, defaultMaxTokens: 32000 }),
     async *stream(options) { dispatched = options; yield { type: 'finish', reason: { kind: 'stop' } } },
   })
@@ -69,6 +91,9 @@ try {
   assert.equal(dispatched.provider, 'qoder')
   assert.equal(dispatched.model, 'model-a')
   assert.equal(dispatched.sessionId, 'fixture-session')
+  await host.complete(input('minimaxintl/model-a'), () => {})
+  assert.equal(dispatched.provider, 'minimaxintl')
+  assert.equal(dispatched.model, 'model-a')
   const tools = [{ name: 'lookup', parameters: { type: 'object' } }]
   await host.complete({ ...input('qoder/model-a'), tools, toolChoice: 'none' }, () => {})
   assert.equal(dispatched.tools, undefined)
@@ -80,6 +105,25 @@ try {
   host.dispose()
   assert.equal(host.catalog().length, 0)
   console.log('ok host bridge dispatches the native provider exactly once without recursive OFM routing')
+
+  let oauthAccounts = [{ id: 'qoder-a', provider: 'qoder', enabled: true, refreshable: false }]
+  const oauthHost = createAccountChannelBridge({ listModels: async provider => provider === 'qoder' ? [{ id: 'model' }] : [] }, () => {}, () => oauthAccounts)
+  await oauthHost.refresh()
+  assert.equal(oauthHost.state().providers.qoder.needsReauth, true)
+  assert.equal(oauthHost.catalog()[0].needsReauth, true)
+  oauthAccounts = [...oauthAccounts, { id: 'qoder-b', provider: 'qoder', enabled: true, refreshable: true }]
+  await oauthHost.refresh()
+  assert.equal(oauthHost.catalog()[0].needsReauth, false)
+  oauthHost.dispose()
+  const refreshingHost = createAccountChannelBridge({ listModels: async provider => {
+    if (provider !== 'qoder') return []
+    oauthAccounts = [{ id: 'qoder-a', provider: 'qoder', enabled: true, refreshable: false }]
+    return [{ id: 'model' }]
+  } }, () => {}, () => oauthAccounts)
+  await refreshingHost.refresh()
+  assert.equal(refreshingHost.catalog()[0].needsReauth, true)
+  refreshingHost.dispose()
+  console.log('ok #716: DSH host bridge reads the account pool and clears lane reauth when one account recovers')
 
   const requests = []
   const fixture = setup(async (request, emit) => {
@@ -101,6 +145,15 @@ try {
   assert.equal(fixture.stats.get().logical.models['combo:accounts'].turns, 1)
   console.log('ok combo fails over before output, with one physical sample per candidate and one logical turn')
 
+  // Issue #747: the candidate that failed says why in its sample; the one that
+  // answered keeps the success shape it always had.
+  const [refusedSample, answeredSample] = fixture.stats.get().samples
+  assert.deepEqual([refusedSample.model, refusedSample.ok, refusedSample.code, refusedSample.detail],
+    [`account:${models[0].id}`, false, 'RATE_LIMIT', 'The provider rate limit was reached.'])
+  assert.equal(answeredSample.ok, true)
+  assert.deepEqual(['code', 'status', 'detail'].filter(key => Object.hasOwn(answeredSample, key)), [])
+  console.log('ok #747: an account-channel failure persists its classified code and fixed detail in the stats sample')
+
   const before = fixture.stats.get().requests
   server = await startForwardServer({ config: () => ({ host: '127.0.0.1', port: 0, enabled: true, key: 'fixture-key' }), modelRows: fixture.runtime.publicModelRows, complete: fixture.runtime.complete })
   const response = await fetch(`http://127.0.0.1:${server.port}/v1/chat/completions`, {
@@ -113,6 +166,16 @@ try {
   assert.equal(fixture.stats.get().logical.turns, 2)
   console.log('ok real OpenAI forward listener executes the same account-channel combo')
 
+  fixture.setRows([...models, { id: 'minimaxintl/model-c', name: 'MiniMax International' }])
+  const internationalResponse = await fetch(`http://127.0.0.1:${server.port}/v1/chat/completions`, {
+    method: 'POST', headers: { authorization: 'Bearer fixture-key', 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'account:minimaxintl/model-c', messages: [{ role: 'user', content: 'hello API' }] }),
+  })
+  assert.equal(internationalResponse.status, 200)
+  assert.equal((await internationalResponse.json()).choices[0].message.content, 'account answer')
+  assert.equal(requests.at(-1).model, 'minimaxintl/model-c')
+  console.log('ok MiniMax international projects and dispatches through the actual forward listener')
+
   let calls = 0
   const partial = setup(async (_request, emit) => {
     calls++
@@ -122,6 +185,9 @@ try {
   const failed = await collect(partial.runtime.adapter.stream(input()))
   assert.equal(calls, 1)
   assert.equal(failed.chunks.at(-1).reason.failure.code, 'STREAM_CUT')
+  assert.deepEqual(partial.stats.get().samples.map(row => [row.ok, row.code, row.detail, row.upstreamCode]),
+    [[false, 'STREAM_CUT', 'The stream ended before the answer was complete.', 'SERVER']],
+    'the sample preserves the upstream classification alongside the replay guard classification')
   assert.equal(partial.stats.get().logical.turns, 1)
   console.log('ok delivered output is never replayed or advanced to another provider')
 
@@ -148,6 +214,7 @@ try {
   await iterator.return()
   assert.equal(returnedAbort, true)
   assert.equal(early.stats.get().requests, 1)
+  assert.deepEqual(early.stats.get().samples.map(row => [row.ok, row.aborted, row.code]), [[false, true, 'ABORTED']])
   assert.equal(early.stats.get().logical.turns, 1)
   assert.equal(early.stats.get().logical.models['combo:accounts'].turns, 1)
   console.log('ok consumer return closes the child and records one physical request and logical turn')
