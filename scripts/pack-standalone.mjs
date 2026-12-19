@@ -57,9 +57,11 @@ const sourceFiles = [
   'src/o2a.js',
   // The extension platform the standalone service mounts like the plugin does
   'src/extensions.js',
+  'src/safe-remove.mjs',
   // The market's native install path is imported by the standalone management
   // router; leaving it out would make every desktop 安装 button a module error.
   'src/native-market.js',
+  'src/safe-remove.mjs',
   'src/canonical-json.js',
   'src/registry-locators.js',
   'src/plugin-platform/production-config.mjs',
